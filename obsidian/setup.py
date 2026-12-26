@@ -32,6 +32,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE / "scripts"))
 try:
     import brain                        # its safe writing and comparing of names
+    import server
 except ImportError:
     print("Ve stažené složce něco chybí. Rozbal celý ZIP a zkus to znovu. Nic jsem nezměnil.")
     sys.exit(2)
@@ -278,7 +279,8 @@ def connect_web(key_file, address):
     try:
         saved = json.loads(key_file.read_text(encoding="utf-8-sig"))
         key, known = saved["klic"].strip(), saved["adresa"].strip().rstrip("/")
-        if not re.fullmatch(r"[\w-]{32,}", key, re.A):
+        own = saved.get("heslo", "").strip()
+        if not re.fullmatch(r"[\w-]{32,}", key, re.A) or 0 < len(own) < brain.SHORTEST:
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         you(f"Soubor s klíčem {key_file} je poškozený. Smaž ho a spusť setup.py s --web znovu. Heslo k mapě pak bude nové.")
@@ -287,12 +289,14 @@ def connect_web(key_file, address):
         you(f'V souboru {key_file} je jiná adresa webu. Přepiš v něm "adresa" na "{address}", klíč nech, a spusť setup.py s --web znovu.')
         return "bad"
     link = key_file.with_name("secondbrain-odkaz.txt")
-    text = f"{address}/#{hashlib.sha256(f'heslo {key}'.encode()).hexdigest()[:24]}\n".encode()
+    text = server.link({"adresa": address, "klic": key, "heslo": own}).encode()
     if not link.is_file() or link.read_bytes() != text:
         brain.put(link, text)
         os.chmod(link, 0o600)
     DONE.append(f"{'Nový klíč pro web je' if result == 'new' else 'Klíč pro web už máš, zůstal stejný'}: {key_file}")
-    DONE.append(f"Přímý odkaz na mapu je v souboru {link}")
+    DONE.append(f"Přímý odkaz na mapu je v souboru {link}" + ("" if own else ". Heslo se vymyslelo samo, je to ta část odkazu za #"))
+    if not own:
+        command("Ve složce vaultu, když chceš vlastní heslo. Po aktualizaci nejdřív restartuj notebook. Spusť to sám, ne přes AI.", "python secondbrain/scripts/server.py --heslo")
     you(f"Odkaz ze souboru {link.name} otevři jednou v každém svém prohlížeči, pak už stačí adresa webu. Klíč ani odkaz nikomu neposílej, ani AI.")
     return result
 
@@ -360,6 +364,8 @@ def set_up(args):
     subjects = Counter(note["predmet"] for note in notes if note.get("predmet"))
     if subjects:
         DONE.append("Předměty nových a změněných zápisků: " + ", ".join(f"{name} ({count})" for name, count in sorted(subjects.items())))
+    if len(notes) > subjects.total():
+        DONE.append(f"Bez předmětu: {len(notes) - subjects.total()}, protože neleží v žádné složce předmětu, třeba Předměty/Biochemie")
     if result.get("necitelne"):
         you("Tyhle zápisky nejdou přečíst, otevři je a zkontroluj: " + ", ".join(result["necitelne"][:10]))
         fine = False

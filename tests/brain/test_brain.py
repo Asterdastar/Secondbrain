@@ -419,17 +419,19 @@ class Sources(Case):
     def subjects(self):
         return {n["cesta"]: n.get("predmet") for n in self.scan()["nova"]}
 
-    def test_subject_from_the_folder(self):
-        for path in ("Biochemie/2. semestr/a", "1. Ročník/ZS 2026/Fyzika/x/b", "2026-27/Školní rok 26/Předměty/Třída 3/Dějiny/c", "2. POLOLETÍ/d", "e",
-                     "Semestrální práce/f", unicodedata.normalize("NFD", "Ročník 1/Chemie/g")):
+    def test_subject_is_the_folder_in_predmety(self):
+        subjects = {"Předměty/Biochemie/Přednáška 3/a": "Biochemie", "Magistr/1. rok/Podzimní semestr/Předměty/Fyzika/b": "Fyzika",
+                    "02 PŘEDMĚTY/3. semestr/c": "3. semestr", "ZS/predmety/Ročníková práce/Předměty/d": "Ročníková práce",
+                    unicodedata.normalize("NFD", "Léto/Předměty/Dějiny/e"): "Dějiny",
+                    "Předměty/f": None, "Magistr/Rozvrh/g": None, "h": None, "Nepředměty/Chemie/i": None,
+                    "Biochemie/Předmět a metody/Přílohy/j": None}
+        for path in subjects:
             self.note(f"{path}.md", "x")
-        self.assertEqual({unicodedata.normalize("NFC", k)[6:-3].split("/")[-1]: v for k, v in self.subjects().items()}, {
-            "Buňka": "Bio", "a": "Biochemie", "b": "Fyzika", "c": "Dějiny", "d": None, "e": None, "f": "Semestrální práce", "g": "Chemie"})
-        self.config({"slozka": "Škola/Biochemie"}, {"slozka": "Škola/2. POLOLETÍ"}, {"slozka": "Škola/1. Ročník", "uroven": 1})
-        self.assertEqual(self.subjects(), {"Škola/Biochemie/2. semestr/a.md": "Biochemie", "Škola/2. POLOLETÍ/d.md": None,
-                                           "Škola/1. Ročník/ZS 2026/Fyzika/x/b.md": "ZS 2026"})
-        self.config({"slozka": "Škola", "uroven": 3})
-        self.assertEqual({v for v in self.subjects().values()}, {None, "Fyzika", "Předměty"})
+        want = {f"Škola/{unicodedata.normalize('NFC', path)}.md": subject for path, subject in subjects.items()}
+        self.assertEqual({unicodedata.normalize("NFC", k): v for k, v in self.subjects().items() if not k.endswith("Buňka.md")}, want)
+        self.config({"slozka": "Škola/Předměty"}, {"slozka": "Škola/ZS/predmety/Ročníková práce"}, {"slozka": "Škola/Magistr", "uroven": 1})      # an old config.json
+        inside = ("Škola/Předměty/", "Škola/ZS/", "Škola/Magistr/")
+        self.assertEqual(self.subjects(), {k: v for k, v in want.items() if k.startswith(inside)})
 
     def test_field_from_the_header(self):
         self.process_all()
@@ -492,7 +494,7 @@ class Sources(Case):
     def test_wrong_sources_are_said(self):
         self.config(self.DIARY)
         self.assertIn("žádná složka", self.brain("scan", code=2)["chyba"])
-        for bad in ({"mapa": "false"}, {"mapa": 0}, {"uroven": 0}, {"uroven": "2"}, {"uroven": True}):
+        for bad in ({"mapa": "false"}, {"mapa": 0}):
             self.config({"slozka": "Škola"}, {"slozka": "Škola/Bio", **bad})
             self.assertIn("smí být", self.brain("scan", code=2)["chyba"])
 

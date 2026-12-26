@@ -300,6 +300,7 @@ class Web(Case):
         self.assertEqual(f"{WEB}/#{self.password(saved['klic'])}\n", self.link.read_text(encoding="utf-8"))
         for text in (str(self.link), "Web běží na tomhle počítači (http://127.0.0.1:8765)", f"nasměruj {WEB} na http://127.0.0.1:8765"):
             self.assertIn(text, out)
+        self.assertIn("Příkaz: python secondbrain/scripts/server.py --heslo", out)
         (_, line), (_, program) = self.logged()
         self.assertEqual([str(self.vault / "secondbrain/scripts/server.py")], program[1:])
         self.assertTrue(Path(program[0]).is_file())
@@ -313,6 +314,23 @@ class Web(Case):
         self.setup()            # an upgrade without --web starts nothing
         self.assertEqual(before, self.tree(self.key, self.link))
         self.assertFalse(self.log.exists())
+
+    def test_his_own_password_stays(self):
+        self.setup("--web", WEB)
+        saved = {**self.read(self.key), "heslo": "moje dlouhé heslo"}
+        self.key.write_text(json.dumps(saved), encoding="utf-8")
+        self.link.unlink()
+        out = self.setup("--web", WEB)
+        self.assertNotIn("moje dlouhé heslo", out)
+        self.assertNotIn("--heslo", out)
+        self.assertEqual((saved, f"{WEB}/#moje%20dlouh%C3%A9%20heslo\n"), (self.read(self.key), self.link.read_text(encoding="utf-8")))
+
+    def test_notes_without_a_subject_are_said(self):
+        self.assertNotIn("Bez předmětu", self.setup())
+        self.file("Škola/Magistr/Rozvrh.md", "# Rozvrh\npondělí\n")
+        out = self.setup()
+        self.assertIn("Biochemie (1), Zoologie (1)", out)
+        self.assertIn("Bez předmětu: 1", out)
 
     def test_server_that_does_not_start_is_said(self):
         out = self.setup("--web", WEB, runs=False, code=1)

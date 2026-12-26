@@ -37,12 +37,12 @@ index/pojmy.tsv (header, then name, aliases, predmet, definice, soubor), index/c
 vault is only read. Hashes ignore BOM and CRLF, so moving to Linux changes nothing.
 
 config.json: {"zdroje": [{"nazev": "Škola", "slozka": "Škola"}, {"nazev": "Deník", "slozka": "Deník", "mapa": false}]}
-"mapa": false = only find --zapisky reads it. "uroven": 2 = the subject is the second folder under the source; without it
-it is the first one that is not just a semester, a year or a class. In a source inside another one the inner one counts.
+"mapa": false = only find --zapisky reads it. In a source inside another one the inner one counts.
+The subject of a note is the folder right inside a folder named Předměty, wherever that lies; a note elsewhere has none.
 
 mapa.html is scripts/index.html with the text of all concepts inside. Pictures are linked, not copied: ![[X]] shows
 X.svg (or X.png), which Excalidraw exports beside the drawing, wherever it lies in the vault.
-With ~/.secondbrain.json {"adresa", "klic"} (setup.py --web makes it, "port" is optional) server.py shows the same file on the
+With ~/.secondbrain.json {"adresa", "klic"} (setup.py --web makes it, "heslo" and "port" are optional) server.py shows the same file on the
 private website. brain.py itself sends nothing anywhere, it only prints the address and says when server.py does not run.
 zalohy/DATE TIME.zip is the undo: the concepts before and after each run when they changed, the last 30.
 
@@ -90,9 +90,9 @@ COPY = re.compile(r"\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d\.zip")
 AT_ONCE = 25000         # characters of notes in one scan; a longer note goes alone
 PICTURES = (".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp")
 LOOK = re.compile(r'\s*(#{1,6}\s|#vložit\b|```|===|---\s*(~.*)?$|flexGrow=|type:\s*\w+\s*$|\[\[[^\]]*\]\]\s*$|"(?!label|value|title)\w+"\s*:)', re.I)
-CONTAINER = re.compile(r"(?<![a-z])(semestr|rocnik|pololeti|trida|skolni[\W_]*rok|predmety?)(?![a-z])|^([\d\W_]|zs|ls)+$")
-SCHOOL = re.compile(r"(?<![a-z])(skol|zapisk|poznamk)")     # a source of this name is no subject
+SUBJECTS = re.compile(r"(?<![a-z])predmety(?![a-z])")       # the folder with the subjects, also "02 Předměty"
 PORT = 8765             # of server.py, on this computer only
+SHORTEST = 12           # characters of a password for the website that he chose himself
 PLACE = '<script type="application/json" id="vaultData"></script>'
 
 
@@ -143,18 +143,18 @@ def find_vault(script):
                             index=scripts.parent / "index", sources=[])
     try:
         config = json.loads((scripts / "config.json").read_text(encoding="utf-8-sig"))
-        sources = [(re.sub(r"[\\/]+", "/", source["slozka"]).strip("/"), source.get("mapa", True), source.get("uroven"))
+        sources = [(re.sub(r"[\\/]+", "/", source["slozka"]).strip("/"), source.get("mapa", True))
                    for source in config["zdroje"]]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise Stop('config.json chybí nebo je poškozený. Má vypadat takto: '
                    '{"zdroje": [{"nazev": "Škola", "slozka": "Škola"}]}, v cestách s /')
-    if not any(mapped for _, mapped, _ in sources):
+    if not any(mapped for _, mapped in sources):
         raise Stop("config.json: v „zdroje“ není žádná složka se zápisky do mapy.")
-    for folder, mapped, level in sources:
+    for folder, mapped in sources:
         if folder[:1] in ("", ".") or "/." in folder or ":" in folder or fold(folder).split("/")[0] == "secondbrain":
             raise Stop(f"config.json: „{folder}“ nemůže být zdrojová složka.")
-        if type(mapped) is not bool or level is not None and (type(level) is not int or level < 1):
-            raise Stop(f"config.json: u „{folder}“ smí být „mapa“ jen true nebo false a „uroven“ jen číslo od 1.")
+        if type(mapped) is not bool:
+            raise Stop(f"config.json: u „{folder}“ smí být „mapa“ jen true nebo false.")
         place, same = vault.root, nfc if mapped else fold
         for part in folder.split("/"):      # Windows would open "škola" too, but links and processed notes say "Škola"
             names = [name for name in os.listdir(place) if same(name) == same(part) and (place / name).is_dir()]
@@ -166,7 +166,7 @@ def find_vault(script):
                 break
         else:
             folder = place.relative_to(vault.root).as_posix()
-        vault.sources.append(SimpleNamespace(folder=folder, mapped=mapped, level=level))
+        vault.sources.append(SimpleNamespace(folder=folder, mapped=mapped))
     return vault
 
 
@@ -178,13 +178,10 @@ def source_of(vault, path):
     return max(filter(holds, vault.sources), key=lambda s: s.folder.count("/"), default=None)
 
 
-def subject(source, path):
-    """The name of the school subject from the folders, or ""."""
-    folders, last = nfc(path).split("/")[source.folder.count("/") + 1:-1], nfc(source.folder).split("/")[-1]
-    if source.level:
-        return "".join(folders[source.level - 1:source.level])
-    names = [name for name in folders if not CONTAINER.search(unaccented(name))]
-    return names[0] if names else "" if CONTAINER.search(unaccented(last)) or SCHOOL.search(unaccented(last)) else last
+def subject(path):
+    """The name of the school subject: the folder right inside the (outermost) folder Předměty, or ""."""
+    folders = nfc(path).split("/")[:-1]
+    return next((name for above, name in zip(folders, folders[1:]) if SUBJECTS.search(unaccented(above))), "")
 
 
 def put(target, data):
@@ -449,7 +446,7 @@ def scan(vault, limit, only=()):
             parts, known = sections(data), state.get(key, "").split(" ")[1:]
             fresh = [part for part in parts if part[3] not in known]
             header = read_header(nfc(plain(data).decode("utf-8", "replace")).split("\n"))[0]
-            names = {"predmet": subject(source_of(vault, path), path), "obor": as_list(header, "obor") or as_list(header, "predmet")}
+            names = {"predmet": subject(path), "obor": as_list(header, "obor") or as_list(header, "predmet")}
             note = {"cesta": path, **{k: v for k, v in names.items() if v}, "znaku": len(data.decode("utf-8", "replace")), "radku": parts[-1][1],
                     "sha": sha, "casti": " ".join([sha, *(part[3] for part in parts)]), "nadpisy": [p[2] for p in fresh if p[4]],
                     "useky": [p[:2] for p in fresh]}
@@ -685,18 +682,18 @@ def find_pictures(vault, concepts):
 
 
 def web_settings():
-    """{"adresa", "klic", "port"} of the private website, or None: then the map is only the file in the vault."""
+    """{"adresa", "klic", "heslo", "port"} of the private website, or None: then the map is only the file in the vault."""
     path = os.environ.get("SECONDBRAIN_WEB") or os.path.expanduser("~/.secondbrain.json")
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-        web = {"adresa": data["adresa"].strip().rstrip("/"), "klic": data["klic"].strip(), "port": data.get("port", PORT)}
+        web = {"adresa": data["adresa"].strip().rstrip("/"), "klic": data["klic"].strip(), "heslo": data.get("heslo", "").strip(), "port": data.get("port", PORT)}
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        web = {"adresa": "", "klic": "", "port": 0}
+        web = {"adresa": "", "klic": "", "heslo": "", "port": 0}
     if (not re.fullmatch(r"https://[\w.-]+(:\d+)?|http://(127\.0\.0\.1|localhost)(:\d+)?", web["adresa"], re.A)
-            or not re.fullmatch(r"[\w-]{32,}", web["klic"], re.A) or type(web["port"]) is not int or not 0 < web["port"] < 65536):
-        raise Stop(f"web: soubor {os.path.basename(path)} nejde přečíst, nebo v něm není správná „adresa“ (https://…) a „klic“")
+            or not re.fullmatch(r"[\w-]{32,}", web["klic"], re.A) or 0 < len(web["heslo"]) < SHORTEST or type(web["port"]) is not int or not 0 < web["port"] < 65536):
+        raise Stop(f"web: soubor {os.path.basename(path)} nejde přečíst, nebo v něm není správná „adresa“ (https://…) a „klic“, nebo je „heslo“ kratší než {SHORTEST} znaků")
     return web
 
 

@@ -2,6 +2,7 @@
 import contextlib
 import gzip
 import http.client
+import io
 import json
 import os
 import shutil
@@ -10,10 +11,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "obsidian/scripts"
 sys.dont_write_bytecode = True
@@ -22,6 +24,7 @@ import brain  # noqa: E402
 import server  # noqa: E402
 
 KEY, DRAWING, SECRET = "k" * 43, "_DATA/Nervová soustava #1 100%.svg", "tajné"
+PASSWORD = server.password({"klic": KEY, "heslo": ""})
 
 
 class Website(unittest.TestCase):
@@ -35,11 +38,12 @@ class Website(unittest.TestCase):
         self.map("<p>tajné</p>", {"kresba": "../" + quote(DRAWING), "x": "../Škola/b.md", "y": "../../klíč.svg", "z": "https://x.cz/a.svg",
                                       "a": "..\\..\\klíč.svg", "b": "../" + (self.box / "klíč.svg").as_posix(), "c": "..///host/share/x.svg", "d": "../..\\klíč.svg"})
         self.file("../klíč.svg", SECRET)
-        self.key(KEY)
         patch = mock.patch.dict(os.environ, {"SECONDBRAIN_WEB": str(self.settings)})
         patch.start()
         self.addCleanup(patch.stop)
         self.web = server.Server(0, self.vault / "secondbrain")
+        self.web.wrong_costs = 0
+        self.key(KEY)
         self.addCleanup(self.web.server_close)
         threading.Thread(target=self.web.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(self.web.shutdown)
@@ -54,8 +58,8 @@ class Website(unittest.TestCase):
         data = json.dumps({"pojmy": {}, "obrazky": pictures}, ensure_ascii=False)
         self.file("secondbrain/mapa.html", text + brain.PLACE.replace("></", f">{data}</"))
 
-    def key(self, key):
-        self.settings.write_text(json.dumps({"adresa": "https://mapa.example.cz", "klic": key}), encoding="utf-8")
+    def key(self, key, **more):
+        self.settings.write_text(json.dumps({"adresa": "https://mapa.example.cz", "klic": key, "port": self.web.server_port, **more}), encoding="utf-8")
 
     def ask(self, method="GET", path="/", body=None, **headers):
         connection = http.client.HTTPConnection("127.0.0.1", self.web.server_port, timeout=10)
@@ -71,19 +75,19 @@ class Website(unittest.TestCase):
         return self.ask("POST", body=urlencode({"heslo": typed}))
 
     def cookie(self):
-        status, headers, _ = self.sign_in(f" {server.password(KEY)} ")
+        status, headers, _ = self.sign_in(f" {PASSWORD} ")
         self.assertEqual((status, headers["Location"]), (303, "/"))
         self.assertRegex(headers["Set-Cookie"], "; HttpOnly; Secure; SameSite=Lax$")
         return headers["Set-Cookie"].split(";")[0]
 
     def test_page_only_after_the_password(self):
-        for cookie in ("", "mapa=", f"mapa={server.password(KEY)}", f"mapa={KEY}", "mapa=ě", "x"):
+        for cookie in ("", "mapa=", f"mapa={PASSWORD}", f"mapa={KEY}", "mapa=ě", "x"):
             for path in ("/", "/" + quote(DRAWING), "/" + quote("_DATA/jiná.svg"), "/neco"):       # the same answer, whether it exists or not
                 status, headers, data = self.ask(path=path, Cookie=cookie.encode("latin-1", "replace").decode("latin-1"))
                 self.assertEqual((status, headers["Cache-Control"]), (401, "no-store, no-transform"))
                 self.assertNotIn(SECRET.encode(), data)
                 self.assertIn("Heslo k mapě".encode(), data)
-        for typed in ("", "x", KEY, server.password(KEY)[1:], "ě" * 20):
+        for typed in ("", "x", KEY, PASSWORD[1:], "ě" * 20):
             status, headers, _ = self.sign_in(typed)
             self.assertEqual((status, headers["Set-Cookie"]), (401, None))
         status, headers, data = self.ask(Cookie=f"y=1; {self.cookie()}")
@@ -134,12 +138,90 @@ class Website(unittest.TestCase):
         (self.vault / "secondbrain/mapa.html").unlink()
         self.assertIn("Mapa tu ještě není".encode(), self.ask(Cookie=cookie)[2])
         self.key("n" * 43)
-        self.assertEqual((self.ask(Cookie=cookie)[0], self.sign_in(server.password(KEY))[0]), (401, 401))
+        self.assertEqual((self.ask(Cookie=cookie)[0], self.sign_in(PASSWORD)[0]), (401, 401))
         for text in ("{", json.dumps({"adresa": "https://x.cz", "klic": ""})):
             self.settings.write_text(text, encoding="utf-8")
             self.assertEqual((self.ask(Cookie=cookie)[0], self.sign_in("")[0]), (500, 500))
         self.settings.unlink()
         self.assertEqual(self.ask(Cookie=cookie)[0], 500)
+
+    def set_password(self, *typed):
+        """What server.py --heslo does when he types this; (exit code, what it printed)."""
+        out = io.TextIOWrapper(io.BytesIO(), encoding="cp1250", write_through=True)      # as a Czech Windows has it
+        with mock.patch.object(sys, "argv", ["server.py", "--heslo"]), mock.patch.object(server.getpass, "getpass", side_effect=typed), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", out):
+            code = server.main() or 0
+        said = out.buffer.getvalue().decode()
+        for text in typed:
+            if text and text is not EOFError:
+                self.assertNotIn(text.strip(), said)
+        return code, said
+
+    def test_his_own_password(self):
+        old, link, own = self.cookie(), self.box / "secondbrain-odkaz.txt", "žluťoučký kůň #1 & 100%"
+        before = self.settings.read_bytes()
+        for typed in (("x1y2z3",), (own, own + "x"), ("",), (EOFError,), ("202612262026",), ("ababababababab",)):
+            self.assertEqual(self.set_password(*typed)[0], 1)
+        self.assertEqual((before, link.exists()), (self.settings.read_bytes(), False))
+        code, out = self.set_password(f" {own} ", own)
+        self.assertEqual((code, json.loads(self.settings.read_text(encoding="utf-8"))),
+                         (0, {"adresa": "https://mapa.example.cz", "klic": KEY, "port": self.web.server_port, "heslo": own}), out)
+        self.assertIn("platí hned", out)
+        self.assertEqual(self.ask(Cookie=old)[0], 401)          # at once, without a restart
+        self.assertEqual(self.sign_in(PASSWORD)[0], 401)
+        status, headers, _ = self.sign_in(own)
+        self.assertEqual((status, self.ask(Cookie=headers["Set-Cookie"].split(";")[0])[0]), (303, 200))
+        address, _, inside = link.read_text(encoding="utf-8").strip().partition("/#")
+        self.assertEqual((address, unquote(inside)), ("https://mapa.example.cz", own))
+        self.assertTrue(inside.isascii() and " " not in inside)
+        self.key(KEY, heslo="krátké")
+        self.assertEqual(self.sign_in("krátké")[0], 500)
+        self.settings.unlink()
+        code, out = self.set_password(own, own)
+        self.assertEqual((code, self.settings.exists()), (1, False))
+        self.assertIn("setup.py s --web", out)
+
+    def test_password_that_does_not_work_yet_is_said(self):
+        own = "čtyři slova bez ladu"
+        with mock.patch.object(server, "password", lambda web: PASSWORD):       # a server from before the upgrade
+            code, out = self.set_password(own, own)
+        self.assertEqual(code, 1)
+        self.assertIn("ještě NEPLATÍ", out)
+        (self.box / "secondbrain-odkaz.txt").unlink()
+        (self.box / "secondbrain-odkaz.txt").mkdir()
+        with mock.patch.object(brain.time, "sleep"):
+            code, out = self.set_password(own + "!", own + "!")
+        self.assertEqual((code, self.sign_in(own + "!")[0]), (1, 303))
+        self.assertIn("Heslo se změnilo, jen odkaz", out)
+        self.assertNotIn("nezměnilo", out)
+        with mock.patch.object(brain, "web_runs", return_value=False):
+            self.assertIn("web teď neběží", self.set_password(own, own)[1])
+
+    def test_one_who_guesses_blocks_only_himself(self):
+        self.web.wrong_costs = 2
+        lines = {ip: int(server.digest(ip), 16) % server.LINES for ip in (f"203.0.113.{n}" for n in range(20))}
+        guest, owner = next((a, b) for a in lines for b in lines if lines[a] != lines[b])
+        body, wrong = urlencode({"heslo": PASSWORD}), urlencode({"heslo": "x"})
+        thread = threading.Thread(target=lambda: self.ask("POST", body=wrong, CF_Connecting_IP=guest))
+        thread.start()
+        while not self.web.lines[lines[guest]].locked():
+            time.sleep(0.01)
+        start = time.monotonic()
+        self.assertEqual(self.ask("POST", body=body, CF_Connecting_IP=owner)[0], 303)
+        self.assertLess(time.monotonic() - start, 1)
+        thread.join()
+
+    def test_wrong_passwords_wait_in_a_line(self):
+        self.web.wrong_costs = 0.3
+        start, answers = time.monotonic(), []
+        guests = [threading.Thread(target=lambda: answers.append(self.sign_in("x")[0])) for _ in range(4)]
+        for guest in guests:
+            guest.start()
+        for guest in guests:
+            guest.join()
+        self.assertEqual(answers, [401] * 4)
+        self.assertGreater(time.monotonic() - start, 1.1)
+        self.assertEqual(server.Server.wrong_costs, 1)
 
     def test_nothing_can_be_written_and_odd_requests_do_no_harm(self):
         before = {p: p.read_bytes() for p in self.box.rglob("*") if p.is_file()}
