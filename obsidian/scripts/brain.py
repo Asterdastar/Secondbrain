@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """brain.py - the part of the second brain that costs no AI tokens. Python 3.10+, nothing to install.
-Lives in Vault/secondbrain/scripts/ next to config.json (the list of source folders).
+Lives in Vault/secondbrain/scripts/ next to config.json (the list of source folders and ignored words).
 
     python secondbrain/scripts/brain.py scan [--limit N]   what is new or changed; N at once (5, about 25,000 characters), 0 = all
                                         [--jen WORD ...]   only notes with the word in the path, the others are not mentioned
@@ -19,7 +19,8 @@ Lives in Vault/secondbrain/scripts/ next to config.json (the list of source fold
             radky = only these lines are new, [] = something was only deleted; pojmy = concept files that link to it,
             or to these parts),
             "ceka": {"zapisku", "znaku"} for what did not fit under the limit, "necitelne": [path],
-            "kresby": [path] of the Excalidraw drawings left out (the first 10, then "a další: N")
+            "kresby": [path] of the Excalidraw drawings left out (the first 10, then "a další: N"),
+            "vynechane": [path] of notes skipped by "vynechat" in config.json (the first 10, then "a další: N")
     done    "oznaceno": number, "nezname": [id]
     find    "nalezeno": number, "pojmy": ["ATP.md: definition"] (the first 30, those with the word in the name first),
             with --zapisky "zapisky": ["Deník/2026-12-01.md 14-31: Titrace > first line of text"] (the best 8) and "necitelne",
@@ -36,8 +37,14 @@ It writes only into secondbrain/: index/scan.json (last scan), index/state.json 
 index/pojmy.tsv (header, then name, aliases, predmet, definice, soubor), index/chybi.md, mapa.html and zalohy/. Everything else in the
 vault is only read. Hashes ignore BOM and CRLF, so moving to Linux changes nothing.
 
-config.json: {"zdroje": [{"nazev": "Škola", "slozka": "Škola"}, {"nazev": "Deník", "slozka": "Deník", "mapa": false}]}
+config.json:
+    {
+      "zdroje": [{"nazev": "Škola", "slozka": "Škola"}, {"nazev": "Deník", "slozka": "Deník", "mapa": false}],
+      "vynechat": ["priklad", "opakovani", "procvicovani"]
+    }
 "mapa": false = only find --zapisky reads it. In a source inside another one the inner one counts.
+"vynechat" (optional) = words matched without accents or letter case against file/folder names AND headings inside notes;
+may also be {"soubory": [...], "nadpisy": [...]} to configure file names and section headings separately.
 The subject of a note is the folder right inside a folder named Předměty, wherever that lies; a note elsewhere has none.
 
 mapa.html is scripts/index.html with the text of all concepts inside. Pictures are linked, not copied: ![[X]] shows
@@ -135,12 +142,37 @@ def leads_away(root, path):
     return os.path.normcase(os.path.realpath(path)) != os.path.normcase(expected)
 
 
+def parse_ignored(raw):
+    """Parse optional config.json 'vynechat' into (file_words, heading_words), normalized without accents or case.
+
+    Supports either:
+      - a simple list of words applied to both file/folder names and section headings:
+        ["priklad", "opakovani", "procvicovani"]
+      - a dictionary separating file/folder names from section headings:
+        {"soubory": ["priklad", "opakovani"], "nadpisy": ["priklad", "opakovani", "ukol"]}
+    """
+    def clean(items, label):
+        if not isinstance(items, list) or not all(isinstance(w, str) for w in items):
+            raise Stop(f'config.json: „{label}“ musí být seznam slov, třeba ["priklad", "opakovani"].')
+        return tuple(dict.fromkeys(w for item in items if (w := unaccented(item).strip())))
+
+    if raw is None:
+        return (), ()
+    if isinstance(raw, list):
+        word_list = clean(raw, "vynechat")
+        return word_list, word_list
+    if isinstance(raw, dict):
+        unknown_keys = set(raw) - {"soubory", "nadpisy"}
+        if unknown_keys:
+            raise Stop(f"config.json: ve „vynechat“ smí být jen „soubory“ a „nadpisy“ (ne {', '.join(sorted(unknown_keys))}).")
+        return clean(raw.get("soubory", []), "vynechat.soubory"), clean(raw.get("nadpisy", []), "vynechat.nadpisy")
+    raise Stop('config.json: „vynechat“ musí být seznam slov (["priklad", "opakovani"]) nebo objekt {"soubory": [...], "nadpisy": [...]}.')
+
+
 def find_vault(script):
     scripts = full(script).parent
     if fold(scripts.parent.name) != "secondbrain":
         raise Stop("brain.py patří do složky secondbrain/scripts/ ve vaultu.")
-    vault = SimpleNamespace(root=scripts.parent.parent, concepts=scripts.parent / "pojmy",
-                            index=scripts.parent / "index", sources=[])
     try:
         config = json.loads((scripts / "config.json").read_text(encoding="utf-8-sig"))
         sources = [(re.sub(r"[\\/]+", "/", source["slozka"]).strip("/"), source.get("mapa", True))
@@ -148,6 +180,10 @@ def find_vault(script):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise Stop('config.json chybí nebo je poškozený. Má vypadat takto: '
                    '{"zdroje": [{"nazev": "Škola", "slozka": "Škola"}]}, v cestách s /')
+    ignore_files, ignore_headings = parse_ignored(config.get("vynechat"))
+    vault = SimpleNamespace(root=scripts.parent.parent, concepts=scripts.parent / "pojmy",
+                            index=scripts.parent / "index", sources=[],
+                            ignore_files=ignore_files, ignore_headings=ignore_headings)
     if not any(mapped for _, mapped in sources):
         raise Stop("config.json: v „zdroje“ není žádná složka se zápisky do mapy.")
     for folder, mapped in sources:
@@ -176,6 +212,24 @@ def source_of(vault, path):
         same = nfc if source.mapped else fold
         return same(path).startswith(same(source.folder) + "/")
     return max(filter(holds, vault.sources), key=lambda s: s.folder.count("/"), default=None)
+
+
+def is_ignored_path(vault, path):
+    """True when the file name or subfolder inside its source matches any word from config.json 'vynechat'."""
+    if not vault.ignore_files:
+        return False
+    source = source_of(vault, path)
+    # Strip the configured root source folder so the source name itself never accidentally triggers an ignore rule.
+    relative = path[len(source.folder) + 1:] if source and fold(path).startswith(fold(source.folder) + "/") else path
+    normalized = unaccented(relative)
+    return any(word in normalized for word in vault.ignore_files)
+
+
+def is_ignored_heading(vault, heading_path):
+    """True when any heading in the section hierarchy (including parent headings) matches config.json 'vynechat'."""
+    if not vault.ignore_headings or not heading_path:
+        return False
+    return any(word in unaccented(title) for title in heading_path for word in vault.ignore_headings)
 
 
 def subject(path):
@@ -416,7 +470,7 @@ def scan(vault, limit, only=()):
     load_concepts(vault)        # stops here when one cannot be read
     backup(vault)       # as it was before the AI starts
     state = load(vault, "state.json")
-    new, changed, seen, unread, drawings, same, skipped, older = {}, {}, set(), [], [], 0, 0, False
+    new, changed, seen, unread, drawings, ignored, same, skipped, older = {}, {}, set(), [], [], [], 0, 0, False
     paths = source_notes(vault)
     here, written = {nfc(path) for path in paths}, {fold(key): key for key in state}
     for key in here - state.keys():         # the same note, only the letter case of a folder or name is other
@@ -424,6 +478,13 @@ def scan(vault, limit, only=()):
             state[key], older = state.pop(written.pop(fold(key))), True
     for path in paths:
         key = nfc(path)
+        # Skip files/folders matching config.json 'vynechat' without reading them; mark as seen so old state entries don't look deleted.
+        if key not in seen and is_ignored_path(vault, path):
+            seen.add(key)
+            if wanted(path):
+                skipped += 1
+                ignored.append(path)
+            continue
         try:
             if key in seen:             # the same name twice, composed and decomposed
                 raise OSError
@@ -444,20 +505,34 @@ def scan(vault, limit, only=()):
                 state[key], older = " ".join([sha, *(part[3] for part in sections(data))]), True
         else:
             parts, known = sections(data), state.get(key, "").split(" ")[1:]
-            fresh = [part for part in parts if part[3] not in known]
+            # Ignore sections whose heading (or parent heading) matches config.json 'vynechat'.
+            fresh = [part for part in parts if part[3] not in known and not is_ignored_heading(vault, part[2])]
+            has_ignored_parts = any(is_ignored_heading(vault, part[2]) for part in parts)
+            if key not in state and has_ignored_parts and not any(part[4] for part in fresh):
+                if wanted(path):
+                    skipped += 1
+                    ignored.append(path)
+                continue
+            part_hashes = {part[3] for part in parts}
+            if key in state and not fresh and has_ignored_parts and known and all(h in part_hashes for h in known):
+                # Only new ignored sections were added to an already-processed note: record new hashes quietly.
+                state[key], older = " ".join([sha, *(part[3] for part in parts)]), True
+                same += wanted(path)
+                continue
             header = read_header(nfc(plain(data).decode("utf-8", "replace")).split("\n"))[0]
             names = {"predmet": subject(path), "obor": as_list(header, "obor") or as_list(header, "predmet")}
             note = {"cesta": path, **{k: v for k, v in names.items() if v}, "znaku": len(data.decode("utf-8", "replace")), "radku": parts[-1][1],
                     "sha": sha, "casti": " ".join([sha, *(part[3] for part in parts)]), "nadpisy": [p[2] for p in fresh if p[4]],
                     "useky": [p[:2] for p in fresh]}
-            if len(fresh) < len(parts):         # an old note: only what is new in it
+            if len(fresh) < len(parts):         # an old note, or a note containing ignored sections: only read relevant line ranges
                 lines, spans = plain(data).decode("utf-8", "replace").split("\n"), []
                 for first, last, *_ in fresh:
                     spans[-1:] = [(spans[-1][0], last)] if spans and spans[-1][1] + 1 == first else [*spans[-1:], (first, last)]
                 note["radky"] = [f"{first}-{last}" for first, last in spans]
                 note["znaku"] = sum(len("\n".join(lines[first - 1:last])) for first, last in spans)
             (changed if key in state else new)[key] = note
-    gone = {key: sha for key, sha in state.items() if key not in seen and (s := source_of(vault, key)) and s.mapped}
+    gone = {key: sha for key, sha in state.items()
+            if key not in seen and (s := source_of(vault, key)) and s.mapped and not is_ignored_path(vault, key)}
     moved, deleted = {}, {}
     for old, sha in ((old, sha.split(" ")[0]) for old, sha in gone.items()):
         twins = [key for key in new if new[key]["sha"] == sha]
@@ -505,6 +580,9 @@ def scan(vault, limit, only=()):
     if drawings:
         data["kresby"] = first_ten(drawings)
         text += [f"Vynechané kresby: {len(drawings)}"] + [f"  {path}" for path in first_ten(drawings)]
+    if ignored:
+        data["vynechane"] = first_ten(ignored)
+        text += [f"Vynechané podle config.json: {len(ignored)}"] + [f"  {path}" for path in first_ten(ignored)]
     if unread:
         data["necitelne"] = unread
         text += [f"Nejde přečíst, zkus scan později: {path}" for path in unread]
@@ -758,6 +836,8 @@ def drawing_name(target):
 def left_out(vault, note, data):
     """[(first line of the part, text)] of what a note says and no concept has: headings that no concept links to, and under
     the others lines whose words are mostly, or whose numbers are, not in the concepts of that note, and pictures."""
+    if is_ignored_path(vault, note["cesta"]):
+        return []
     stem, parts = fold(note["cesta"])[:-3], sections(data)
     own = (stem, stem.split("/")[-1], stem + ".md")
     starts = tuple(o + "#" for o in own[:2])
@@ -765,10 +845,12 @@ def left_out(vault, note, data):
     concepts = [(c, links) for c, links in concepts if any(link in own or link.startswith(starts) for link in links)]
     names = {bare(part) for _, links in concepts for link in links for s in starts if link.startswith(s)
              for part in link[len(s):].split("#")}
+    # Sections matching config.json 'vynechat' are intentionally skipped and never reported as missing.
+    active_parts = [part for part in parts if not is_ignored_heading(vault, part[2])]
     if not concepts:
-        return [(part[0], "") for part in parts if part[4]]         # nothing at all
-    twice, ok = {t for t, n in Counter(bare(p[2][-1]) for p in parts if p[2]).items() if n > 1}, set()
-    for path in (part[2] for part in parts if part[4]):
+        return [(part[0], "") for part in active_parts if part[4]]         # nothing at all
+    twice, ok = {t for t, n in Counter(bare(p[2][-1]) for p in active_parts if p[2]).items() if n > 1}, set()
+    for path in (part[2] for part in active_parts if part[4]):
         keys = [bare(title) for title in path]
         ok |= {tuple(path[:i + 1]) for i in range(len(path)) if any(k in names and k not in twice for k in keys[i:])}
         if keys and keys[-1] in twice and keys[-1] in names and (not keys[:-1] or names & set(keys[:-1])):
@@ -777,7 +859,7 @@ def left_out(vault, note, data):
     pictures = {drawing_name(embed) for c, _ in concepts for embed in c.embeds}
     lines, out = data.decode("utf-8", "replace").split("\n"), []
     body, start = visible(lines), header_end(lines)
-    for first, last, path, _, says in parts:
+    for first, last, path, _, says in active_parts:
         if says and path and tuple(path) not in ok:
             out.append((first, " > ".join(path[-2:] if bare(path[-1]) in twice else path[-1:])))
             continue
